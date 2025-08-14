@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tile OCR (Auto Hue + Fallback)</title>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:16px}
+  .row{display:flex;gap:12px;flex-wrap:wrap}
+  figure{margin:0}
+  figcaption{font-size:12px;color:#666;margin:4px 0 8px}
+  img,canvas{max-width:100%;height:auto;border:1px solid #ddd;border-radius:6px;background:#fafafa}
+  #log{white-space:pre-wrap;background:#111;color:#0f0;padding:8px;border-radius:6px;min-height:80px}
+  .pill{display:inline-block;background:#f3f5f8;border:1px solid #d7dbe0;border-radius:999px;padding:6px 10px;margin:4px 6px 0 0}
+  label{font-size:12px;color:#555}
+  input[type="number"]{width:64px;border:none;background:transparent;color:#111}
+</style>
+</head>
+<body>
+<h2>Tile OCR (Auto Hue + Fallback)</h2>
+<input type="file" id="file" accept="image/*">
+<div class="pill"><label>Crop bottom (px): <input id="crop" type="number" min="0" value="240"></label></div>
+
+<div class="row" style="margin-top:10px">
+  <figure>
+    <figcaption>Original</figcaption>
+    <img id="preview" alt="preview">
+  </figure>
+  <figure>
+    <figcaption>Processed (OCR input)</figcaption>
+    <canvas id="processed"></canvas>
+  </figure>
+</div>
+
+<h3>OCR Result</h3>
+<pre id="out">—</pre>
+
+<h3>Debug Log</h3>
+<pre id="log"></pre>
+
+<script>
+const log = (...a)=>{ const el=document.getElementById('log'); el.textContent += a.join(' ') + "\n"; console.log(...a); };
+
+function rgb2hsv(r,g,b){
+  r/=255; g/=255; b/=255;
+  const max=Math.max(r,g,b), min=Math.min(r,g,b), d=max-min;
+  let h=0, s=max===0?0:d/max, v=max;
+  if(d!==0){
+    switch(max){
+      case r: h=((g-b)/d)%6; break;
+      case g: h=(b-r)/d+2; break;
+      case b: h=(r-g)/d+4; break;
+    }
+    h*=60; if(h<0) h+=360;
+  }
+  return {h, s:s*100, v:v*100};
+}
+
+function toCanvasFromImage(img, cropBottomPx){
+  const w = img.naturalWidth, h = img.naturalHeight;
+  let sx=0, sy=0, sw=w, sh=h;
+  if(cropBottomPx>0 && cropBottomPx < h){ sy = h - cropBottomPx; sh = cropBottomPx; }
+  const c = document.createElement('canvas');
+  c.width = sw; c.height = sh;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+  return c;
+}
+
+function estimateYellowHue(canvas){
+  const {width:w,height:h} = canvas;
+  const ctx = canvas.getContext('2d', { willReadFrequently:true });
+  const { data } = ctx.getImageData(0,0,w,h);
+  const bins = new Array(181).fill(0);
+  for(let i=0;i<data.length;i+=16){
+    const r=data[i], g=data[i+1], b=data[i+2];
+    const {h,s,v} = rgb2hsv(r,g,b);
+    if(s>25 && v>65){
+      const hh = Math.round(Math.min(180, Math.max(0, h)));
+      bins[hh]++;
+    }
+  }
+  let peak=0, peakIdx=-1;
+  for(let i=0;i<bins.length;i++){
+    if(bins[i]>peak){ peak=bins[i]; peakIdx=i; }
+  }
+  return {peakHue: peakIdx, strength: peak};
+}
+
+function preprocessTiles(canvasIn){
+  const w = canvasIn.width, h = canvasIn.height;
+  const src = document.createElement('canvas');
+  src.width=w; src.height=h;
+  const sctx = src.getContext('2d', { willReadFrequently:true });
+  sctx.drawImage(canvasIn, 0, 0);
+
+  const {peakHue, strength} = estimateYellowHue(canvasIn);
+  log('estimated hue:', peakHue, 'strength:', strength);
+
+  const imageData = sctx.getImageData(0,0,w,h);
+  const data = imageData.data;
+  let blackPixels = 0;
+
+  if(peakHue>=35 && peakHue<=75 && strength>200){
+    const H_MIN = peakHue - 15;
+    const H_MAX = peakHue + 15;
+    const S_MIN = 25;
+    const V_MIN = 55;
+    for(let i=0;i<data.length;i+=4){
+      const {h, s, v} = rgb2hsv(data[i], data[i+1], data[i+2]);
+      const isYellow = (h>=H_MIN && h<=H_MAX && s>=S_MIN && v>=V_MIN);
+      if(!isYellow){ data[i]=255; data[i+1]=255; data[i+2]=255; }
+    }
+    sctx.putImageData(imageData,0,0);
+    const masked = sctx.getImageData(0,0,w,h);
+    const md = masked.data;
+    for(let i=0;i<md.length;i+=4){
+      const lum = 0.2126*md[i] + 0.7152*md[i+1] + 0.0722*md[i+2];
+      const isBlack = lum < 90;
+      md[i] = isBlack ? 0 : 255;
+      md[i+1] = isBlack ? 0 : 255;
+      md[i+2] = isBlack ? 0 : 255;
+      if(isBlack) blackPixels++;
+    }
+    sctx.putImageData(masked,0,0);
+  } else {
+    for(let i=0;i<data.length;i+=4){
+      const lum = 0.2126*data[i] + 0.7152*data[i+1] + 0.0722*data[i+2];
+      const isBlack = lum < 90;
+      data[i] = isBlack ? 0 : 255;
+      data[i+1] = isBlack ? 0 : 255;
+      data[i+2] = isBlack ? 0 : 255;
+      if(isBlack) blackPixels++;
+    }
+    sctx.putImageData(imageData,0,0);
+  }
+
+  log('black pixels after preprocess:', blackPixels);
+  return {canvas: src, blackPixels};
+}
+
+function drawToProcessed(out, src){
+  out.width = src.width;
+  out.height = src.height;
+  out.getContext('2d').drawImage(src,0,0);
+}
+
+async function runOCR(canvas){
+  const options = {
+    logger: m => log('tess', m.status || '', m.progress !== undefined ? m.progress : ''),
+    tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    psm: 7,
+  };
+  const { data: { text } } = await Tesseract.recognize(canvas, 'eng', options);
+  return (text || '').trim();
+}
+
+document.getElementById('file').addEventListener('change', async (e)=>{
+  const f = e.target.files && e.target.files[0];
+  if(!f){ log('No file'); return; }
+  const fr = new FileReader();
+  fr.onload = async ()=>{
+    const dataURL = fr.result;
+    const img = new Image();
+    img.onload = async ()=>{
+      log('Image loaded:', img.naturalWidth + 'x' + img.naturalHeight);
+      document.getElementById('preview').src = dataURL;
+      const cropPx = parseInt(document.getElementById('crop').value || '0', 10);
+      const cropped = toCanvasFromImage(img, cropPx);
+      const {canvas: processed, blackPixels} = preprocessTiles(cropped);
+      drawToProcessed(document.getElementById('processed'), processed);
+      if(blackPixels < 1000){
+        log('Warning: very few black pixels — result may be empty. Try adjusting crop.');
+      }
+      try{
+        document.getElementById('out').textContent = 'Working…';
+        const text = await runOCR(processed);
+        document.getElementById('out').textContent = text || '(no text)';
+      }catch(err){
+        document.getElementById('out').textContent = 'OCR error (see log)';
+        log('OCR error:', err && (err.message || err));
+      }
+    };
+    img.src = dataURL;
+  };
+  fr.readAsDataURL(f);
+});
+</script>
+</body>
+</html>
